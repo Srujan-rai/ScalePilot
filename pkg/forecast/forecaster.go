@@ -43,6 +43,11 @@ type ModelParams struct {
 
 	// RMSE is the in-sample root mean squared error.
 	RMSE float64 `json:"rmse"`
+
+	// StepSeconds is the sampling interval of the training data. One model
+	// step equals this duration, so Predict must use the same step. Zero for
+	// models cached before this field existed.
+	StepSeconds int64 `json:"stepSeconds,omitempty"`
 }
 
 // Forecaster is the primary interface for training and querying forecast models.

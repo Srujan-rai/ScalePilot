@@ -1,6 +1,7 @@
 package forecast
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -96,5 +97,18 @@ func TestReplicasFromForecastPeak_TrimSpace(t *testing.T) {
 	}
 	if r != 5 {
 		t.Errorf("got %d, want 5", r)
+	}
+}
+
+func TestForecastOverflow(t *testing.T) {
+	limit := int32(50)
+	if got, err := ReplicasFromForecastPeak(1e12, "", &limit); err != nil || got != limit {
+		t.Fatalf("got %d, %v", got, err)
+	}
+	for _, value := range []float64{1e12, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		peak := PeakOverHorizon(&ForecastResult{PredictedValues: []DataPoint{{Value: value}}}, false)
+		if _, err := ReplicasFromForecastPeak(peak, "", nil); err == nil {
+			t.Fatalf("accepted %v", value)
+		}
 	}
 }

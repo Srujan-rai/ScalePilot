@@ -2,6 +2,8 @@ package prometheus
 
 import (
 	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	promapi "github.com/prometheus/client_golang/api"
@@ -40,6 +42,9 @@ func parseMatrix(result model.Value) ([]forecast.DataPoint, error) {
 	var points []forecast.DataPoint
 	for _, series := range matrix {
 		for _, sample := range series.Values {
+			if math.IsNaN(float64(sample.Value)) || math.IsInf(float64(sample.Value), 0) {
+				continue
+			}
 			points = append(points, forecast.DataPoint{
 				Timestamp: sample.Timestamp.Time(),
 				Value:     float64(sample.Value),
@@ -51,6 +56,9 @@ func parseMatrix(result model.Value) ([]forecast.DataPoint, error) {
 		return nil, fmt.Errorf("range query returned empty result")
 	}
 
+	if len(matrix) > 1 {
+		slices.SortStableFunc(points, func(a, b forecast.DataPoint) int { return a.Timestamp.Compare(b.Timestamp) })
+	}
 	return points, nil
 }
 
