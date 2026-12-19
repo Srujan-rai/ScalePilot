@@ -185,11 +185,9 @@ func TestCachedQuerier_NoDuplicateFetchOnConcurrentExpiry(t *testing.T) {
 	inner := &mockQuerier{
 		data: &CostData{CurrentSpendMillidollars: 1000},
 	}
-	// Very short TTL so it expires immediately.
-	cached := NewCachedQuerier(inner, time.Nanosecond)
-
-	// Expire the cache by sleeping.
-	time.Sleep(time.Millisecond)
+	cached := NewCachedQuerier(inner, time.Minute)
+	_, _ = cached.GetCurrentCost(context.Background(), "prod")
+	cached.cache["prod"].expiresAt = time.Now().Add(-time.Second)
 
 	// 20 goroutines all see the cache miss simultaneously.
 	var wg sync.WaitGroup
@@ -202,9 +200,47 @@ func TestCachedQuerier_NoDuplicateFetchOnConcurrentExpiry(t *testing.T) {
 	}
 	wg.Wait()
 
-	// The double-check pattern should reduce (but not necessarily eliminate)
-	// duplicate fetches. At minimum, the data must always be returned.
-	if inner.getCallCount() < 1 {
-		t.Error("expected at least 1 inner call")
+	if got := inner.getCallCount(); got != 2 {
+		t.Errorf("expected initial fetch and one refresh, got %d calls", got)
+	}
+}
+
+type delayedQuerier struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (q delayedQuerier) Provider() string { return "delayed" }
+
+func (q delayedQuerier) GetCurrentCost(context.Context, string) (*CostData, error) {
+	select {
+	case <-q.started:
+		return &CostData{CurrentSpendMillidollars: 200}, nil
+	default:
+		close(q.started)
+		<-q.release
+		return &CostData{CurrentSpendMillidollars: 100}, nil
+	}
+}
+
+func TestCachedQuerier_InvalidatedFetchCannotOverwriteRefresh(t *testing.T) {
+	q := delayedQuerier{started: make(chan struct{}), release: make(chan struct{})}
+	cache := NewCachedQuerier(q, time.Minute)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = cache.GetCurrentCost(context.Background(), "prod")
+	}()
+	<-q.started
+	cache.Invalidate("prod")
+	fresh, err := cache.GetCurrentCost(context.Background(), "prod")
+	close(q.release)
+	<-done
+	if err != nil || fresh.CurrentSpendMillidollars != 200 {
+		t.Fatalf("refresh returned %v, %v", fresh, err)
+	}
+	got, err := cache.GetCurrentCost(context.Background(), "prod")
+	if err != nil || got.CurrentSpendMillidollars != 200 {
+		t.Fatalf("after stale fetch completed, cache returned %v, %v", got, err)
 	}
 }
