@@ -211,3 +211,28 @@ func TestSortByPriority(t *testing.T) {
 		t.Errorf("unexpected order: %s, %s, %s", entries[0].Name, entries[1].Name, entries[2].Name)
 	}
 }
+
+type blockingChecker struct{ started, release chan struct{} }
+
+func (b blockingChecker) CheckHealth(context.Context, *rest.Config) error {
+	close(b.started)
+	<-b.release
+	return fmt.Errorf("old endpoint unavailable")
+}
+
+func TestReplacementIgnoresOldProbe(t *testing.T) {
+	checker := blockingChecker{make(chan struct{}), make(chan struct{})}
+	reg := &clusterRegistry{checker: checker, clusters: map[string]*ClusterEntry{"a": {Config: &rest.Config{Host: "old"}}}}
+	done := make(chan struct{})
+	go func() { reg.RunHealthChecks(context.Background()); close(done) }()
+	<-checker.started
+	reg.mu.Lock()
+	reg.clusters["a"] = &ClusterEntry{Config: &rest.Config{Host: "new"}, Healthy: true}
+	reg.mu.Unlock()
+	close(checker.release)
+	<-done
+	entry, _ := reg.Get("a")
+	if !entry.Healthy || entry.LastError != nil {
+		t.Fatal("stale probe changed replacement health")
+	}
+}

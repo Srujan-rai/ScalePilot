@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -169,7 +170,7 @@ func doReconcile(t *testing.T, r *FederatedScaledObjectReconciler, name string) 
 	}
 
 	var fso autoscalingv1alpha1.FederatedScaledObject
-	if err := r.Client.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, &fso); err != nil {
+	if err := r.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, &fso); err != nil {
 		t.Fatalf("Get FSO after reconcile: %v", err)
 	}
 	return fso
@@ -280,7 +281,7 @@ func TestFSO_Cooldown_OnlyTriggersOnSuccess(t *testing.T) {
 	}
 
 	var updated autoscalingv1alpha1.FederatedScaledObject
-	_ = r.Client.Get(context.Background(), types.NamespacedName{Name: "fso-5", Namespace: "default"}, &updated)
+	_ = r.Get(context.Background(), types.NamespacedName{Name: "fso-5", Namespace: "default"}, &updated)
 
 	if updated.Status.LastScaleTime != nil {
 		t.Error("expected LastScaleTime to remain nil when all scale operations failed")
@@ -386,7 +387,7 @@ func TestFSO_InvalidThreshold_ErrorCondition(t *testing.T) {
 	}
 
 	var updated autoscalingv1alpha1.FederatedScaledObject
-	_ = r.Client.Get(context.Background(), types.NamespacedName{Name: "fso-9", Namespace: "default"}, &updated)
+	_ = r.Get(context.Background(), types.NamespacedName{Name: "fso-9", Namespace: "default"}, &updated)
 
 	cond := findFSOCondition(updated.Status.Conditions, "Ready")
 	if cond == nil {
@@ -423,7 +424,7 @@ func TestFSO_MetricQueryFailure_ErrorCondition(t *testing.T) {
 	}
 
 	var updated autoscalingv1alpha1.FederatedScaledObject
-	_ = r.Client.Get(context.Background(), types.NamespacedName{Name: "fso-10", Namespace: "default"}, &updated)
+	_ = r.Get(context.Background(), types.NamespacedName{Name: "fso-10", Namespace: "default"}, &updated)
 
 	cond := findFSOCondition(updated.Status.Conditions, "Ready")
 	if cond == nil {
@@ -441,8 +442,8 @@ func TestFSO_PriorityOrder_LowerPriorityFilledFirst(t *testing.T) {
 	s := fsoScheme()
 	cap := int32(5)
 	fso := newFSO("fso-11", "10", 60,
-		overflowCluster("oc-high-priority", 1, &cap), // priority 1 (lower = first)
 		overflowCluster("oc-low-priority", 2, &cap),  // priority 2 (used second)
+		overflowCluster("oc-high-priority", 1, &cap), // priority 1 (lower = first)
 	)
 	c := fsoClient(s, fso, primaryDeploy(8))
 
@@ -450,8 +451,8 @@ func TestFSO_PriorityOrder_LowerPriorityFilledFirst(t *testing.T) {
 		clusterEntry("oc-high-priority", true, 1, &cap),
 		clusterEntry("oc-low-priority", true, 2, &cap),
 	)
-	// metric=18, primary=8 → need 10 overflow; cap=5 per cluster → oc-high gets 5, oc-low gets 5
-	r := reconcilerFor(c, reg, 18.0, nil, nil)
+	// Demand exceeds the first cluster by two replicas.
+	r := reconcilerFor(c, reg, 15.0, nil, nil)
 
 	updated := doReconcile(t, r, "fso-11")
 
@@ -469,8 +470,8 @@ func TestFSO_PriorityOrder_LowerPriorityFilledFirst(t *testing.T) {
 	lowReplicas := clusterReplicas["oc-low-priority"]
 
 	// Priority 1 cluster should be filled to capacity before priority 2 is used.
-	if highReplicas < lowReplicas {
-		t.Errorf("expected higher-priority cluster (priority=1) to have >= replicas than lower-priority, got high=%d low=%d", highReplicas, lowReplicas)
+	if highReplicas != 5 || lowReplicas != 2 {
+		t.Errorf("expected 5 high and 2 low replicas, got high=%d low=%d", highReplicas, lowReplicas)
 	}
 }
 
@@ -512,4 +513,50 @@ func findFSOCondition(conditions []metav1.Condition, condType string) *metav1.Co
 		}
 	}
 	return nil
+}
+
+func TestFSOSuppressionPreservesOverflow(t *testing.T) {
+	for _, mode := range []string{"dry-run", "blackout", "cooldown"} {
+		t.Run(mode, func(t *testing.T) {
+			fso := newFSO("held", "10", 120, overflowCluster("oc", 1, nil))
+			fso.Status.OverflowClusters = []autoscalingv1alpha1.OverflowClusterStatus{{Name: "oc", Replicas: 3}}
+			profile := &autoscalingv1alpha1.ClusterScaleProfile{ObjectMeta: metav1.ObjectMeta{Name: "profile"}}
+			profile.Spec.EnableGlobalDryRun = mode == "dry-run"
+			profile.Status.ActiveBlackout = mode == "blackout"
+			if mode == "cooldown" {
+				recent := metav1.NewTime(time.Now().Add(-30 * time.Second).Truncate(time.Second))
+				fso.Status.LastScaleTime = &recent
+			}
+			remote := primaryDeploy(3)
+			remote.Name = "worker-overflow"
+			entry := clusterEntry("oc", true, 1, nil, remote)
+			r := reconcilerFor(fsoClient(fsoScheme(), fso, profile, primaryDeploy(5)), newFSORegistry(entry), 12, nil, nil)
+			updated := doReconcile(t, r, fso.Name)
+			var got appsv1.Deployment
+			if err := entry.Client.Get(context.Background(), client.ObjectKeyFromObject(remote), &got); err != nil {
+				t.Fatal(err)
+			}
+			if *got.Spec.Replicas != 3 || updated.Status.TotalReplicas != 8 || !updated.Status.SpilloverActive || !updated.Status.LastScaleTime.Equal(fso.Status.LastScaleTime) {
+				t.Fatalf("replicas=%d status=%+v", *got.Spec.Replicas, updated.Status)
+			}
+		})
+	}
+}
+
+func TestFSOMetricBounds(t *testing.T) {
+	for _, tc := range []struct {
+		threshold string
+		value     float64
+		reason    string
+	}{
+		{"NaN", 5, "InvalidThreshold"}, {"10", math.Inf(1), "InvalidMetric"}, {"10", math.NaN(), "InvalidMetric"}, {"10", 1e20, "Reconciled"},
+	} {
+		fso := newFSO("bounds", tc.threshold, 0, overflowCluster("oc", 1, int32p(5)))
+		r := reconcilerFor(fsoClient(fsoScheme(), fso, primaryDeploy(2)), newFSORegistry(clusterEntry("oc", true, 1, nil)), tc.value, nil, nil)
+		updated := doReconcile(t, r, fso.Name)
+		cond := findFSOCondition(updated.Status.Conditions, "Ready")
+		if cond == nil || cond.Reason != tc.reason || (tc.reason == "Reconciled" && updated.Status.TotalReplicas != 7) {
+			t.Errorf("case %+v status %+v", tc, updated.Status)
+		}
+	}
 }
