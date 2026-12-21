@@ -16,13 +16,13 @@ var (
 		},
 		[]string{"result"},
 	)
-	// ForecastHPAPatchesTotal counts attempts to raise HPA minReplicas.
+	// ForecastHPAPatchesTotal counts attempts to change HPA minReplicas.
 	ForecastHPAPatchesTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "scalepilot",
 			Subsystem: "forecastpolicy",
 			Name:      "hpa_minreplicas_patch_total",
-			Help:      "HPA minReplicas patch attempts (applied, skipped_dry_run, skipped_guard, skipped_profile, skipped_no_change).",
+			Help:      "HPA minReplicas patch attempts (applied, restored, skipped_dry_run, skipped_guard, skipped_profile).",
 		},
 		[]string{"result"},
 	)

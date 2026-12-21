@@ -45,12 +45,13 @@ type CachedQuerier struct {
 	inner CostQuerier
 	ttl   time.Duration
 
-	mu    sync.RWMutex
+	mu    sync.Mutex
 	cache map[string]*cachedEntry
 }
 
 type cachedEntry struct {
-	data      *CostData
+	ready     chan struct{}
+	data      CostData
 	expiresAt time.Time
 }
 
@@ -67,39 +68,47 @@ func NewCachedQuerier(inner CostQuerier, ttl time.Duration) *CachedQuerier {
 }
 
 // GetCurrentCost returns cached data if fresh, otherwise queries the underlying provider.
-// A double-check under the write lock prevents concurrent goroutines from
-// issuing duplicate backend queries when the cache entry expires simultaneously.
+// A pending entry lets concurrent callers wait without blocking other namespaces.
 func (c *CachedQuerier) GetCurrentCost(ctx context.Context, namespace string) (*CostData, error) {
-	c.mu.RLock()
-	if entry, ok := c.cache[namespace]; ok && time.Now().Before(entry.expiresAt) {
-		data := entry.data
-		c.mu.RUnlock()
-		return data, nil
-	}
-	c.mu.RUnlock()
+	for {
+		c.mu.Lock()
+		if entry := c.cache[namespace]; entry != nil {
+			if ready := entry.ready; ready != nil {
+				c.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-ready:
+					continue
+				}
+			}
+			if time.Now().Before(entry.expiresAt) {
+				data := entry.data
+				c.mu.Unlock()
+				return &data, nil
+			}
+		}
 
-	// Re-check under write lock so only one goroutine fetches for this namespace.
-	c.mu.Lock()
-	if entry, ok := c.cache[namespace]; ok && time.Now().Before(entry.expiresAt) {
-		data := entry.data
+		entry := &cachedEntry{ready: make(chan struct{})}
+		c.cache[namespace] = entry
 		c.mu.Unlock()
-		return data, nil
-	}
-	c.mu.Unlock()
 
-	data, err := c.inner.GetCurrentCost(ctx, namespace)
-	if err != nil {
-		return nil, err
+		data, err := c.inner.GetCurrentCost(ctx, namespace)
+		c.mu.Lock()
+		// Invalidate may have removed or replaced this entry during the fetch.
+		if c.cache[namespace] == entry {
+			if err != nil || data == nil {
+				delete(c.cache, namespace)
+			} else {
+				entry.data = *data
+				entry.expiresAt = time.Now().Add(c.ttl)
+			}
+		}
+		close(entry.ready)
+		entry.ready = nil
+		c.mu.Unlock()
+		return data, err
 	}
-
-	c.mu.Lock()
-	c.cache[namespace] = &cachedEntry{
-		data:      data,
-		expiresAt: time.Now().Add(c.ttl),
-	}
-	c.mu.Unlock()
-
-	return data, nil
 }
 
 // Provider delegates to the inner querier.

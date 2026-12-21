@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"time"
 
@@ -96,6 +97,13 @@ func (r *FederatedScaledObjectReconciler) Reconcile(ctx context.Context, req ctr
 			fmt.Sprintf("parsing thresholdValue %q: %v", fso.Spec.Metric.ThresholdValue, err))
 	}
 
+	if math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+		return r.updateFSOStatusError(ctx, &fso, now, "InvalidThreshold", "threshold must be finite")
+	}
+	if math.IsNaN(currentValue) || math.IsInf(currentValue, 0) {
+		return r.updateFSOStatusError(ctx, &fso, now, "InvalidMetric", "metric must be finite")
+	}
+
 	// Read primary deployment replicas.
 	var primaryDeploy appsv1.Deployment
 	primaryKey := types.NamespacedName{
@@ -126,7 +134,7 @@ func (r *FederatedScaledObjectReconciler) Reconcile(ctx context.Context, req ctr
 	}
 
 	// Determine if spillover is needed.
-	spilloverNeeded := currentValue > threshold && !scalePolicy.Blocked && !scalePolicy.GlobalDryRun
+	spilloverNeeded := currentValue > threshold
 
 	inCooldown := false
 	if fso.Status.LastScaleTime != nil {
@@ -143,12 +151,18 @@ func (r *FederatedScaledObjectReconciler) Reconcile(ctx context.Context, req ctr
 
 	// Drive total replicas toward ceil(currentValue), distributing the
 	// remaining need across clusters in priority order.
-	targetTotal := int32(math.Ceil(currentValue))
+	targetTotal := int32(math.Min(math.MaxInt32, math.Max(0, math.Ceil(currentValue))))
 	if targetTotal < primaryReplicas {
 		targetTotal = primaryReplicas
 	}
 
-	for _, oc := range fso.Spec.OverflowClusters {
+	clusters := append([]autoscalingv1alpha1.ClusterRef(nil), fso.Spec.OverflowClusters...)
+	sort.SliceStable(clusters, func(i, j int) bool { return clusters[i].Priority < clusters[j].Priority })
+	previous := make(map[string]autoscalingv1alpha1.OverflowClusterStatus)
+	for _, old := range fso.Status.OverflowClusters {
+		previous[old.Name] = old
+	}
+	for _, oc := range clusters {
 		status := autoscalingv1alpha1.OverflowClusterStatus{
 			Name:     oc.Name,
 			Replicas: 0,
@@ -165,23 +179,19 @@ func (r *FederatedScaledObjectReconciler) Reconcile(ctx context.Context, req ctr
 		}
 
 		// If spillover needed and cluster is healthy, scale up on overflow.
-		if spilloverNeeded && status.Healthy && !inCooldown {
-			desiredOverflow := targetTotal - totalReplicas
-			if desiredOverflow < 0 {
-				desiredOverflow = 0
-			}
-			if oc.MaxCapacity != nil && desiredOverflow > *oc.MaxCapacity {
-				desiredOverflow = *oc.MaxCapacity
+		if inCooldown || scalePolicy.ShouldSuppress() != "" {
+			status.Replicas = previous[oc.Name].Replicas
+			status.LastSpillTime = previous[oc.Name].LastSpillTime
+		} else if spilloverNeeded && status.Healthy {
+			desiredOverflow := max(targetTotal-totalReplicas, 0)
+			if oc.MaxCapacity != nil {
+				desiredOverflow = min(desiredOverflow, *oc.MaxCapacity)
 			}
 
 			// Respect max total replicas.
 			if fso.Spec.MaxTotalReplicas != nil {
 				remaining := *fso.Spec.MaxTotalReplicas - totalReplicas
-				if remaining <= 0 {
-					desiredOverflow = 0
-				} else if desiredOverflow > remaining {
-					desiredOverflow = remaining
-				}
+				desiredOverflow = min(desiredOverflow, max(0, remaining))
 			}
 
 			if desiredOverflow > 0 && r.ClusterRegistry != nil {
@@ -191,16 +201,17 @@ func (r *FederatedScaledObjectReconciler) Reconcile(ctx context.Context, req ctr
 					status.Replicas = desiredOverflow
 					spillMeta := metav1.NewTime(now)
 					status.LastSpillTime = &spillMeta
-					spilloverActive = true
+					fso.Status.LastScaleTime = &spillMeta
 				}
 			}
-		} else if !spilloverNeeded && status.Healthy && !inCooldown {
+		} else if !spilloverNeeded && status.Healthy {
 			// Scale down overflow when metric is below threshold.
 			if err := r.scaleDownOverflow(ctx, fso, oc); err != nil {
 				logger.Error(err, "failed to scale down overflow", "cluster", oc.Name)
 			}
 		}
 
+		spilloverActive = spilloverActive || status.Replicas > 0
 		totalReplicas += status.Replicas
 		overflowStatuses = append(overflowStatuses, status)
 	}
@@ -211,10 +222,6 @@ func (r *FederatedScaledObjectReconciler) Reconcile(ctx context.Context, req ctr
 	fso.Status.CurrentMetricValue = fmt.Sprintf("%.2f", currentValue)
 	fso.Status.SpilloverActive = spilloverActive
 	fso.Status.OverflowClusters = overflowStatuses
-
-	if spilloverActive {
-		fso.Status.LastScaleTime = &nowMeta
-	}
 
 	readyCondition := metav1.Condition{
 		Type:               "Ready",

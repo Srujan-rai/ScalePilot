@@ -136,14 +136,16 @@ func TestValidateFederatedScaledObject_InvalidThreshold(t *testing.T) {
 			Metric: SpilloverMetric{
 				Query:             "queue_depth",
 				PrometheusAddress: "http://prom:9090",
-				ThresholdValue:    "not-a-number",
 			},
 			Workload: WorkloadTemplate{DeploymentName: "api", Namespace: "default"},
 		},
 	}
-	errs := validateFederatedScaledObject(fso)
-	if len(errs) != 1 {
-		t.Fatalf("expected 1 error for invalid threshold, got %d: %v", len(errs), errs)
+	for _, threshold := range []string{"not-a-number", "NaN", "+Inf", "-Inf"} {
+		fso.Spec.Metric.ThresholdValue = threshold
+		errs := validateFederatedScaledObject(fso)
+		if len(errs) != 1 || errs[0].Field != "spec.metric.thresholdValue" {
+			t.Fatalf("expected threshold error for %q, got %v", threshold, errs)
+		}
 	}
 }
 

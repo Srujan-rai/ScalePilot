@@ -159,12 +159,12 @@ func validateFederatedScaledObject(fso *FederatedScaledObject) field.ErrorList {
 	var errs field.ErrorList
 	specPath := field.NewPath("spec")
 
-	_, err := strconv.ParseFloat(fso.Spec.Metric.ThresholdValue, 64)
-	if err != nil {
+	threshold, err := strconv.ParseFloat(fso.Spec.Metric.ThresholdValue, 64)
+	if err != nil || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
 		errs = append(errs, field.Invalid(
 			specPath.Child("metric", "thresholdValue"),
 			fso.Spec.Metric.ThresholdValue,
-			"must be a valid numeric value",
+			"must be a finite numeric value",
 		))
 	}
 

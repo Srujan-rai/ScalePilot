@@ -36,7 +36,8 @@ type Registry interface {
 	// Register adds or updates a cluster entry from a raw kubeconfig.
 	// namespace, maxCapacity, and priority are stored on the entry and used for
 	// overflow routing; pass "" / nil / 0 to use defaults.
-	Register(ctx context.Context, name string, kubeconfig []byte, scheme *runtime.Scheme, namespace string, maxCapacity *int32, priority int32) error
+	Register(ctx context.Context, name string, kubeconfig []byte, scheme *runtime.Scheme,
+		namespace string, maxCapacity *int32, priority int32) error
 
 	// Unregister removes a cluster from the registry.
 	Unregister(name string)
@@ -73,7 +74,8 @@ func NewRegistry(checker HealthChecker) Registry {
 
 // Register adds or replaces a cluster entry by parsing the provided kubeconfig
 // bytes and constructing a controller-runtime client.
-func (r *clusterRegistry) Register(ctx context.Context, name string, kubeconfig []byte, scheme *runtime.Scheme, namespace string, maxCapacity *int32, priority int32) error {
+func (r *clusterRegistry) Register(ctx context.Context, name string, kubeconfig []byte, scheme *runtime.Scheme,
+	namespace string, maxCapacity *int32, priority int32) error {
 	cfg, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
 	if err != nil {
 		return fmt.Errorf("parsing kubeconfig for cluster %s: %w", name, err)
@@ -182,7 +184,8 @@ func (r *clusterRegistry) RunHealthChecks(ctx context.Context) {
 
 	for res := range results {
 		r.mu.Lock()
-		if entry, ok := r.clusters[res.name]; ok {
+		// A replacement registration must not inherit an old probe result.
+		if entry, ok := r.clusters[res.name]; ok && entry.Config == configs[res.name] {
 			entry.Healthy = res.err == nil
 			entry.LastProbe = time.Now()
 			entry.LastError = res.err

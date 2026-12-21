@@ -3,6 +3,7 @@ package prometheus
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -63,7 +64,7 @@ func TestParseMatrix_MultiSeries(t *testing.T) {
 		&model.SampleStream{
 			Metric: model.Metric{"instance": "a"},
 			Values: []model.SamplePair{
-				{Timestamp: now, Value: 1.0},
+				{Timestamp: now + 60000, Value: 1.0},
 			},
 		},
 		&model.SampleStream{
@@ -81,6 +82,9 @@ func TestParseMatrix_MultiSeries(t *testing.T) {
 	}
 	if len(points) != 3 {
 		t.Fatalf("expected 3 points (flattened), got %d", len(points))
+	}
+	if points[0].Value != 2 || points[1].Value != 1 || points[2].Value != 3 {
+		t.Fatalf("unexpected time order: %v", points)
 	}
 }
 
@@ -242,5 +246,21 @@ func TestClient_InstantQuery_ServerError(t *testing.T) {
 	_, err = q.InstantQuery(context.Background(), "up")
 	if err == nil {
 		t.Error("expected error for server error")
+	}
+}
+
+func TestParseMatrix_NonFinite(t *testing.T) {
+	for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		_, err := parseMatrix(model.Matrix{{Values: []model.SamplePair{{Value: model.SampleValue(value)}}}})
+		if err == nil {
+			t.Fatalf("accepted %v", value)
+		}
+	}
+}
+
+func TestParseMatrix_MixedSamples(t *testing.T) {
+	points, err := parseMatrix(model.Matrix{{Values: []model.SamplePair{{Value: model.SampleValue(math.NaN())}, {Value: 3}}}})
+	if err != nil || len(points) != 1 || points[0].Value != 3 {
+		t.Fatalf("got %v, %v", points, err)
 	}
 }

@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	autoscalingv1alpha1 "github.com/srujan-rai/scalepilot/api/v1alpha1"
@@ -66,7 +67,6 @@ type ForecastPolicyReconciler struct {
 	ForecasterFactory    ForecasterFactory
 	MetricQuerierFactory func(address string) (MetricQuerier, error)
 	Recorder             record.EventRecorder
-
 	// trainMu and training guard against overlapping trainModelAsync goroutines
 	// for the same policy while a run is still in flight.
 	trainMu     sync.Mutex
@@ -104,28 +104,8 @@ func (r *ForecastPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	needsRetrain := policy.Status.LastTrainedAt == nil ||
 		now.Sub(policy.Status.LastTrainedAt.Time) > time.Duration(policy.Spec.RetrainIntervalMinutes)*time.Minute
 
-	if needsRetrain {
-		key := req.String()
-		r.trainMu.Lock()
-		if r.trainingNow == nil {
-			r.trainingNow = make(map[string]struct{})
-		}
-		if _, busy := r.trainingNow[key]; !busy {
-			r.trainingNow[key] = struct{}{}
-			policyCopy := policy.DeepCopy()
-			r.trainMu.Unlock()
-			go func() {
-				defer func() {
-					r.trainMu.Lock()
-					delete(r.trainingNow, key)
-					r.trainMu.Unlock()
-				}()
-				r.trainModelAsync(context.Background(), *policyCopy)
-			}()
-			logger.Info("triggered background model retraining")
-		} else {
-			r.trainMu.Unlock()
-		}
+	if needsRetrain && r.startTraining(req.String(), &policy) {
+		logger.Info("triggered background model retraining")
 	}
 
 	// Load the cached model from ConfigMap.
@@ -133,6 +113,10 @@ func (r *ForecastPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	var cm corev1.ConfigMap
 	if err := r.Get(ctx, types.NamespacedName{Name: cmName, Namespace: policy.Namespace}, &cm); err != nil {
 		if errors.IsNotFound(err) {
+			// A deleted model cannot be used even if its training timestamp is fresh.
+			if !needsRetrain {
+				r.startTraining(req.String(), &policy)
+			}
 			// Preserve a prior TrainingFailed status message instead of replacing it
 			// with generic ModelNotReady on every requeue.
 			for i := range policy.Status.Conditions {
@@ -160,12 +144,7 @@ func (r *ForecastPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return r.updateStatusError(ctx, &policy, "ModelCorrupted", fmt.Sprintf("failed to parse model: %v", err)), nil
 	}
 
-	factory := r.ForecasterFactory
-	if factory == nil {
-		factory = defaultForecasterFactory
-	}
-
-	forecaster, err := factory(policy.Spec)
+	forecaster, err := r.newForecaster(policy.Spec)
 	if err != nil {
 		return r.updateStatusError(ctx, &policy, "InvalidConfig", err.Error()), nil
 	}
@@ -174,9 +153,9 @@ func (r *ForecastPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return r.updateStatusError(ctx, &policy, "ModelLoadFailed", err.Error()), nil
 	}
 
-	// Run prediction for the lead-time window.
-	horizon := time.Duration(policy.Spec.LeadTimeMinutes) * time.Minute
-	step := 1 * time.Minute
+	// Run prediction for the lead-time window at the model's training step.
+	step := predictionStep(&params, policy.Spec)
+	horizon := predictionHorizon(time.Duration(policy.Spec.LeadTimeMinutes)*time.Minute, step)
 	result, err := forecaster.Predict(ctx, horizon, step)
 	if err != nil {
 		return r.updateStatusError(ctx, &policy, "PredictionFailed", err.Error()), nil
@@ -205,6 +184,9 @@ func (r *ForecastPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if hpa.Spec.MinReplicas != nil {
 		currentMin = *hpa.Spec.MinReplicas
 	}
+	// Preserve the forecast in status, but never request an invalid HPA minimum.
+	plan := planMinReplicas(currentMin, hpa.Annotations, min(predictedReplicas, hpa.Spec.MaxReplicas))
+	_, hasBaseline := hpa.Annotations[annotationBaselineMinReplicas]
 
 	// Check cluster-wide scaling policy (blackouts, global dry-run).
 	guard := &ScaleGuard{Reader: r.Client}
@@ -219,57 +201,41 @@ func (r *ForecastPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			"predictedReplicas", predictedReplicas)
 	}
 
-	wantRaise := predictedReplicas > currentMin
-	skipRaise := ""
+	// skip is why a wanted change was not applied. Blackouts and dry-run freeze
+	// both directions; the scale-up guard only gates raises.
+	wantChange := plan.Raise || plan.Lower
+
+	skip := ""
 	var guardDetail string
-	if wantRaise && dryRun {
-		skipRaise = "dry_run"
-	} else if wantRaise && scalePolicy.Blocked {
-		skipRaise = "profile"
-	} else if wantRaise && policy.Spec.ScaleUpGuard != nil {
-		allow, _, msg, err := r.evaluateScaleUpGuard(ctx, &policy)
+	switch {
+	case wantChange && dryRun:
+		skip = "dry_run"
+	case wantChange && scalePolicy.Blocked:
+		skip = "profile"
+	case plan.Raise && policy.Spec.ScaleUpGuard != nil:
+		allow, _, detail, err := r.evaluateScaleUpGuard(ctx, &policy)
 		if err != nil {
 			return r.updateStatusError(ctx, &policy, "ScaleUpGuardError", err.Error()), nil
 		}
 		if !allow {
-			skipRaise = "guard"
-			guardDetail = msg
-			logger.Info("scale-up blocked by scaleUpGuard", "detail", msg)
+			skip = "guard"
+			guardDetail = detail
+		}
+	}
+	applied := wantChange && skip == ""
+	// A leftover baseline annotation would make a later manual minReplicas
+	// edit look like a forecast raise, so drop it once it is no longer needed.
+	// Only on no-change cycles: when a change was skipped (blackout, dry-run)
+	// the HPA must stay exactly as it is.
+	staleBaseline := hasBaseline && !plan.KeepBaseline && !wantChange && !dryRun && !scalePolicy.Blocked
+
+	if applied || staleBaseline {
+		if err := r.applyMinReplicas(ctx, &hpa, plan); err != nil {
+			return ctrl.Result{}, fmt.Errorf("patching HPA %s minReplicas: %w", hpaKey, err)
 		}
 	}
 
-	if wantRaise && skipRaise == "" {
-		hpa.Spec.MinReplicas = &predictedReplicas
-		if err := r.Update(ctx, &hpa); err != nil {
-			return ctrl.Result{}, fmt.Errorf("patching HPA %s minReplicas: %w", hpaKey, err)
-		}
-		scalepilotmetrics.ForecastHPAPatchesTotal.WithLabelValues("applied").Inc()
-		if r.Recorder != nil {
-			r.Recorder.Eventf(&policy, corev1.EventTypeNormal, "HPAMinReplicasPatched",
-				"Set HPA %s/%s minReplicas from %d to %d (predicted peak %.2f)",
-				hpaKey.Namespace, hpaKey.Name, currentMin, predictedReplicas, peakValue)
-		}
-		logger.Info("patched HPA minReplicas",
-			"hpa", hpaKey,
-			"from", currentMin,
-			"to", predictedReplicas,
-			"leadTimeMinutes", policy.Spec.LeadTimeMinutes)
-	} else if wantRaise {
-		switch skipRaise {
-		case "dry_run":
-			scalepilotmetrics.ForecastHPAPatchesTotal.WithLabelValues("skipped_dry_run").Inc()
-		case "profile":
-			scalepilotmetrics.ForecastHPAPatchesTotal.WithLabelValues("skipped_profile").Inc()
-		case "guard":
-			scalepilotmetrics.ForecastHPAPatchesTotal.WithLabelValues("skipped_guard").Inc()
-		}
-		logger.Info("skipped raising HPA minReplicas",
-			"hpa", hpaKey,
-			"from", currentMin,
-			"to", predictedReplicas,
-			"skip", skipRaise,
-			"profileReason", suppressReason)
-	}
+	r.recordScaleOutcome(ctx, &policy, hpaKey, plan, currentMin, peakValue, applied, skip, suppressReason)
 
 	// Update status.
 	nowMeta := metav1.NewTime(now)
@@ -290,33 +256,9 @@ func (r *ForecastPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	setCondition(&policy.Status.Conditions, readyCondition)
 
-	patchCondition := metav1.Condition{
-		Type:               string(autoscalingv1alpha1.ForecastConditionPatchApplied),
-		ObservedGeneration: policy.Generation,
-		LastTransitionTime: nowMeta,
-	}
-	switch {
-	case wantRaise && skipRaise == "":
-		patchCondition.Status = metav1.ConditionTrue
-		patchCondition.Reason = "Patched"
-		patchCondition.Message = fmt.Sprintf("HPA minReplicas set to %d (was %d)", predictedReplicas, currentMin)
-	case wantRaise && skipRaise == "guard":
-		patchCondition.Status = metav1.ConditionFalse
-		patchCondition.Reason = "ScaleUpGuardBlocked"
-		patchCondition.Message = guardDetail
-	case wantRaise && skipRaise == "dry_run":
-		patchCondition.Status = metav1.ConditionFalse
-		patchCondition.Reason = "DryRun"
-		patchCondition.Message = fmt.Sprintf("Would set minReplicas to %d (current %d)", predictedReplicas, currentMin)
-	case wantRaise && skipRaise == "profile":
-		patchCondition.Status = metav1.ConditionFalse
-		patchCondition.Reason = "ScalingSuppressed"
-		patchCondition.Message = fmt.Sprintf("Would set minReplicas to %d; suppressed: %s", predictedReplicas, suppressReason)
-	default:
-		patchCondition.Status = metav1.ConditionFalse
-		patchCondition.Reason = "NoChangeNeeded"
-		patchCondition.Message = fmt.Sprintf("Current minReplicas %d is sufficient", currentMin)
-	}
+	patchCondition := scaleOutcomeCondition(plan, currentMin, applied, skip, guardDetail, suppressReason)
+	patchCondition.ObservedGeneration = policy.Generation
+	patchCondition.LastTransitionTime = nowMeta
 	setCondition(&policy.Status.Conditions, patchCondition)
 
 	// Clear any error condition.
@@ -344,12 +286,7 @@ func (r *ForecastPolicyReconciler) trainModelAsync(ctx context.Context, policy a
 	ctx, cancel := context.WithTimeout(ctx, trainingFetchTimeout)
 	defer cancel()
 
-	factory := r.ForecasterFactory
-	if factory == nil {
-		factory = defaultForecasterFactory
-	}
-
-	forecaster, err := factory(policy.Spec)
+	forecaster, err := r.newForecaster(policy.Spec)
 	if err != nil {
 		logger.Error(err, "failed to create forecaster")
 		r.reportTrainingFailure(policyKey, fmt.Sprintf("forecaster: %v", err))
@@ -372,10 +309,7 @@ func (r *ForecastPolicyReconciler) trainModelAsync(ctx context.Context, policy a
 	}
 
 	historyDur := parseDurationShorthand(policy.Spec.MetricSource.HistoryDuration)
-	stepInterval := 5 * time.Minute
-	if policy.Spec.MetricSource.StepInterval != "" {
-		stepInterval = parseDurationShorthand(policy.Spec.MetricSource.StepInterval)
-	}
+	stepInterval := trainingStep(policy.Spec)
 
 	now := time.Now()
 	data, err := querier.RangeQuery(ctx, policy.Spec.MetricSource.Query,
@@ -404,6 +338,8 @@ func (r *ForecastPolicyReconciler) trainModelAsync(ctx context.Context, policy a
 		return
 	}
 
+	params.StepSeconds = int64(stepInterval / time.Second)
+
 	paramsJSON, err := json.Marshal(params)
 	if err != nil {
 		logger.Error(err, "failed to serialize model params")
@@ -431,6 +367,11 @@ func (r *ForecastPolicyReconciler) trainModelAsync(ctx context.Context, policy a
 					"model": string(paramsJSON),
 				},
 			}
+			if err := r.setModelOwner(&policy, &cm); err != nil {
+				logger.Error(err, "failed to set owner on model ConfigMap")
+				r.reportTrainingFailure(policyKey, fmt.Sprintf("owner reference: %v", err))
+				return
+			}
 			if err := r.Create(ctx, &cm); err != nil {
 				logger.Error(err, "failed to create model ConfigMap")
 				r.reportTrainingFailure(policyKey, fmt.Sprintf("create ConfigMap: %v", err))
@@ -449,7 +390,16 @@ func (r *ForecastPolicyReconciler) trainModelAsync(ctx context.Context, policy a
 		return
 	}
 
+	if cm.Data == nil {
+		cm.Data = map[string]string{}
+	}
 	cm.Data["model"] = string(paramsJSON)
+	// Adopt ConfigMaps written by versions that did not set an owner.
+	if err := r.setModelOwner(&policy, &cm); err != nil {
+		logger.Error(err, "failed to set owner on model ConfigMap")
+		r.reportTrainingFailure(policyKey, fmt.Sprintf("owner reference: %v", err))
+		return
+	}
 	if err := r.Update(ctx, &cm); err != nil {
 		logger.Error(err, "failed to update model ConfigMap")
 		r.reportTrainingFailure(policyKey, fmt.Sprintf("update ConfigMap: %v", err))
@@ -519,7 +469,36 @@ func (r *ForecastPolicyReconciler) updateStatusError(ctx context.Context, policy
 func (r *ForecastPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&autoscalingv1alpha1.ForecastPolicy{}).
+		// Owned model ConfigMaps: reconcile as soon as training writes a model
+		// instead of waiting for the next periodic requeue.
+		Owns(&corev1.ConfigMap{}).
 		Complete(r)
+}
+
+// setModelOwner makes the policy the controller owner of its model ConfigMap
+// so the ConfigMap is garbage-collected when the policy is deleted.
+func (r *ForecastPolicyReconciler) setModelOwner(policy *autoscalingv1alpha1.ForecastPolicy, cm *corev1.ConfigMap) error {
+	if r.Scheme == nil {
+		return fmt.Errorf("reconciler Scheme is nil")
+	}
+	return controllerutil.SetControllerReference(policy, cm, r.Scheme)
+}
+
+// applyMinReplicas merge-patches only minReplicas and the baseline annotation,
+// so it does not clobber fields other controllers (e.g. KEDA) manage on the HPA.
+func (r *ForecastPolicyReconciler) applyMinReplicas(ctx context.Context, hpa *autoscalingv2.HorizontalPodAutoscaler, plan minReplicasPlan) error {
+	base := hpa.DeepCopy()
+	target := plan.Target
+	hpa.Spec.MinReplicas = &target
+	if plan.KeepBaseline {
+		if hpa.Annotations == nil {
+			hpa.Annotations = map[string]string{}
+		}
+		hpa.Annotations[annotationBaselineMinReplicas] = strconv.Itoa(int(plan.Baseline))
+	} else {
+		delete(hpa.Annotations, annotationBaselineMinReplicas)
+	}
+	return r.Patch(ctx, hpa, client.MergeFrom(base))
 }
 
 func modelConfigMapName(policyName string) string {
@@ -551,10 +530,20 @@ func (r *ForecastPolicyReconciler) evaluateScaleUpGuard(ctx context.Context, pol
 	if err != nil {
 		return false, 0, "", fmt.Errorf("parse scaleUpGuard.maxMetricValue: %w", err)
 	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || math.IsNaN(maxVal) || math.IsInf(maxVal, 0) {
+		return false, 0, "", fmt.Errorf("scale-up guard requires a finite observation and threshold")
+	}
 	if val > maxVal {
 		return false, val, fmt.Sprintf("instant query value %.6g > max %.6g", val, maxVal), nil
 	}
 	return true, val, "", nil
+}
+
+func (r *ForecastPolicyReconciler) newForecaster(spec autoscalingv1alpha1.ForecastPolicySpec) (forecast.Forecaster, error) {
+	if r.ForecasterFactory != nil {
+		return r.ForecasterFactory(spec)
+	}
+	return defaultForecasterFactory(spec)
 }
 
 // defaultForecasterFactory creates a Forecaster from the policy spec using
@@ -640,4 +629,165 @@ func clearErrorCondition(conditions *[]metav1.Condition, generation int64, now m
 		Message:            "No errors",
 	}
 	setCondition(conditions, cleared)
+}
+
+// defaultTrainingStep is the range-query resolution used when
+// spec.metricSource.stepInterval is unset.
+const defaultTrainingStep = 5 * time.Minute
+
+// trainingStep returns the range-query step used to build training data.
+func trainingStep(spec autoscalingv1alpha1.ForecastPolicySpec) time.Duration {
+	if spec.MetricSource.StepInterval == "" {
+		return defaultTrainingStep
+	}
+	return parseDurationShorthand(spec.MetricSource.StepInterval)
+}
+
+// predictionStep returns the interval one model step represents. Models are
+// sequence models: predicting at any other step silently rescales the horizon
+// (e.g. 1m steps on a 5m-trained model forecast 5x further ahead than asked).
+func predictionStep(params *forecast.ModelParams, spec autoscalingv1alpha1.ForecastPolicySpec) time.Duration {
+	if params.StepSeconds > 0 {
+		return time.Duration(params.StepSeconds) * time.Second
+	}
+	return trainingStep(spec)
+}
+
+// predictionHorizon rounds lead up to a whole number of steps (minimum one),
+// so a lead time shorter than the training step still yields a forecast.
+func predictionHorizon(lead, step time.Duration) time.Duration {
+	n := (lead + step - 1) / step
+	if n < 1 {
+		n = 1
+	}
+	return n * step
+}
+
+// annotationBaselineMinReplicas records the HPA's own minReplicas before
+// ScalePilot first raised it, so the value can be restored once the predicted
+// spike has passed.
+const annotationBaselineMinReplicas = "scalepilot.io/baseline-min-replicas"
+
+// minReplicasPlan is the outcome of planMinReplicas.
+type minReplicasPlan struct {
+	Target       int32 // minReplicas the HPA should have
+	Baseline     int32 // the HPA's own minReplicas, without forecast influence
+	Raise        bool  // Target > current
+	Lower        bool  // Target < current, only when ScalePilot raised it earlier
+	KeepBaseline bool  // baseline annotation must be present after applying
+}
+
+// planMinReplicas decides the HPA minReplicas for a forecast. Target is
+// max(baseline, predicted): it rises ahead of spikes and falls back toward the
+// baseline after them, but never below what the user configured.
+func planMinReplicas(currentMin int32, annotations map[string]string, predicted int32) minReplicasPlan {
+	baseline := currentMin
+	raisedBefore := false
+	if v, ok := annotations[annotationBaselineMinReplicas]; ok {
+		if n, err := strconv.ParseInt(v, 10, 32); err == nil && n >= 1 && n <= int64(currentMin) {
+			baseline = int32(n)
+			raisedBefore = true
+		}
+	}
+	target := baseline
+	if predicted > target {
+		target = predicted
+	}
+	return minReplicasPlan{
+		Target:       target,
+		Baseline:     baseline,
+		Raise:        target > currentMin,
+		Lower:        raisedBefore && target < currentMin,
+		KeepBaseline: target > baseline,
+	}
+}
+
+// scaleOutcomeCondition builds the PatchApplied condition describing what
+// happened to the HPA's minReplicas this cycle.
+func scaleOutcomeCondition(plan minReplicasPlan, currentMin int32, applied bool, skip, guardDetail, suppressReason string) metav1.Condition {
+	c := metav1.Condition{
+		Type:   string(autoscalingv1alpha1.ForecastConditionPatchApplied),
+		Status: metav1.ConditionFalse,
+	}
+	switch {
+	case applied && plan.Raise:
+		c.Status = metav1.ConditionTrue
+		c.Reason = "Patched"
+		c.Message = fmt.Sprintf("HPA minReplicas set to %d (was %d)", plan.Target, currentMin)
+	case applied && plan.Lower:
+		c.Status = metav1.ConditionTrue
+		c.Reason = "Restored"
+		c.Message = fmt.Sprintf("HPA minReplicas lowered to %d (was %d, baseline %d)", plan.Target, currentMin, plan.Baseline)
+	case skip == "guard":
+		c.Reason = "ScaleUpGuardBlocked"
+		c.Message = guardDetail
+	case skip == "dry_run":
+		c.Reason = "DryRun"
+		c.Message = fmt.Sprintf("Would set minReplicas to %d (current %d)", plan.Target, currentMin)
+	case skip == "profile":
+		c.Reason = "ScalingSuppressed"
+		c.Message = fmt.Sprintf("Would set minReplicas to %d; suppressed: %s", plan.Target, suppressReason)
+	default:
+		c.Reason = "NoChangeNeeded"
+		c.Message = fmt.Sprintf("Current minReplicas %d is sufficient", currentMin)
+	}
+	return c
+}
+
+// startTraining launches trainModelAsync for the policy unless a run for the
+// same key is already in flight. It reports whether a new run was started.
+func (r *ForecastPolicyReconciler) startTraining(key string, policy *autoscalingv1alpha1.ForecastPolicy) bool {
+	r.trainMu.Lock()
+	defer r.trainMu.Unlock()
+	if r.trainingNow == nil {
+		r.trainingNow = make(map[string]struct{})
+	}
+	if _, busy := r.trainingNow[key]; busy {
+		return false
+	}
+	r.trainingNow[key] = struct{}{}
+	policyCopy := policy.DeepCopy()
+	go func() {
+		defer func() {
+			r.trainMu.Lock()
+			delete(r.trainingNow, key)
+			r.trainMu.Unlock()
+		}()
+		r.trainModelAsync(context.Background(), *policyCopy)
+	}()
+	return true
+}
+
+// recordScaleOutcome emits metrics, an event and a log line for this cycle's
+// minReplicas decision.
+func (r *ForecastPolicyReconciler) recordScaleOutcome(ctx context.Context, policy *autoscalingv1alpha1.ForecastPolicy,
+	hpaKey types.NamespacedName, plan minReplicasPlan, currentMin int32, peakValue float64,
+	applied bool, skip, suppressReason string) {
+	logger := log.FromContext(ctx)
+	if applied {
+		outcome, eventReason := "applied", "HPAMinReplicasPatched"
+		if plan.Lower {
+			outcome, eventReason = "restored", "HPAMinReplicasRestored"
+		}
+		scalepilotmetrics.ForecastHPAPatchesTotal.WithLabelValues(outcome).Inc()
+		if r.Recorder != nil {
+			r.Recorder.Eventf(policy, corev1.EventTypeNormal, eventReason,
+				"Set HPA %s/%s minReplicas from %d to %d (predicted peak %.2f, baseline %d)",
+				hpaKey.Namespace, hpaKey.Name, currentMin, plan.Target, peakValue, plan.Baseline)
+		}
+		logger.Info("patched HPA minReplicas",
+			"hpa", hpaKey,
+			"from", currentMin,
+			"to", plan.Target,
+			"baseline", plan.Baseline,
+			"leadTimeMinutes", policy.Spec.LeadTimeMinutes)
+	} else if plan.Raise || plan.Lower {
+		scalepilotmetrics.ForecastHPAPatchesTotal.WithLabelValues("skipped_" + skip).Inc()
+		logger.Info("skipped changing HPA minReplicas",
+			"hpa", hpaKey,
+			"from", currentMin,
+			"to", plan.Target,
+			"skip", skip,
+			"profileReason", suppressReason)
+	}
 }

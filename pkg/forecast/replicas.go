@@ -20,6 +20,9 @@ func PeakOverHorizon(result *ForecastResult, useUpper bool) float64 {
 	}
 	var peak float64
 	for _, dp := range series {
+		if math.IsNaN(dp.Value) || math.IsInf(dp.Value, 0) {
+			return dp.Value
+		}
 		if dp.Value > peak {
 			peak = dp.Value
 		}
@@ -32,6 +35,9 @@ func PeakOverHorizon(result *ForecastResult, useUpper bool) float64 {
 // If targetPerReplica is non-empty, it must parse to a finite float > 0 and replicas = ceil(peak / target).
 // The result is clamped to at least 1 and to maxCap when maxCap is non-nil.
 func ReplicasFromForecastPeak(peak float64, targetPerReplica string, maxCap *int32) (int32, error) {
+	if math.IsNaN(peak) || math.IsInf(peak, 0) {
+		return 0, fmt.Errorf("forecast peak must be finite")
+	}
 	targetPerReplica = strings.TrimSpace(targetPerReplica)
 
 	var raw float64
@@ -48,12 +54,13 @@ func ReplicasFromForecastPeak(peak float64, targetPerReplica string, maxCap *int
 		raw = peak / t
 	}
 
-	replicas := int32(math.Ceil(raw))
-	if replicas < 1 {
-		replicas = 1
+	// Clamp before converting to avoid overflowing int32 and scaling down on high demand.
+	raw = max(1, raw)
+	if maxCap != nil && *maxCap >= 1 {
+		raw = min(raw, float64(*maxCap))
 	}
-	if maxCap != nil && *maxCap >= 1 && replicas > *maxCap {
-		replicas = *maxCap
+	if raw > math.MaxInt32 {
+		return 0, fmt.Errorf("forecast exceeds int32 replica range")
 	}
-	return replicas, nil
+	return int32(math.Ceil(raw)), nil
 }

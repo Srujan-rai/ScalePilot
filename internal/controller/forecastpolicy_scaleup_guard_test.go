@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -34,6 +35,22 @@ func TestEvaluateScaleUpGuard(t *testing.T) {
 			},
 		}
 	}
+
+	t.Run("invalid observations and thresholds cannot allow a raise", func(t *testing.T) {
+		for _, tc := range []struct {
+			value float64
+			limit string
+		}{{math.NaN(), "10"}, {math.Inf(-1), "10"}, {1, "NaN"}, {1, "+Inf"}} {
+			p := basePolicy()
+			p.Spec.ScaleUpGuard = &autoscalingv1alpha1.ScaleUpGuard{Query: "up", MaxMetricValue: tc.limit}
+			r := &ForecastPolicyReconciler{MetricQuerierFactory: func(string) (MetricQuerier, error) {
+				return fakeQuerier{instant: tc.value}, nil
+			}}
+			if allow, _, _, err := r.evaluateScaleUpGuard(ctx, p); allow || err == nil {
+				t.Errorf("value=%v limit=%s allow=%v err=%v", tc.value, tc.limit, allow, err)
+			}
+		}
+	})
 
 	t.Run("nil guard allows", func(t *testing.T) {
 		r := &ForecastPolicyReconciler{}
