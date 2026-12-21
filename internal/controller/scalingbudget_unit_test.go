@@ -37,7 +37,7 @@ func budgetClient(objs ...client.Object) client.Client {
 		Build()
 }
 
-func newBudget(name string, ceiling int64, warningPct int) *autoscalingv1alpha1.ScalingBudget {
+func newBudget(name string, ceiling int64) *autoscalingv1alpha1.ScalingBudget {
 	return &autoscalingv1alpha1.ScalingBudget{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: autoscalingv1alpha1.ScalingBudgetSpec{
@@ -50,7 +50,7 @@ func newBudget(name string, ceiling int64, warningPct int) *autoscalingv1alpha1.
 				},
 			},
 			BreachAction:            autoscalingv1alpha1.BreachActionDelay,
-			WarningThresholdPercent: warningPct,
+			WarningThresholdPercent: 80,
 			PollIntervalMinutes:     5,
 		},
 	}
@@ -92,7 +92,7 @@ func reconcileBudget(t *testing.T, r *ScalingBudgetReconciler, name string) auto
 		t.Fatalf("Reconcile error: %v", err)
 	}
 	var sb autoscalingv1alpha1.ScalingBudget
-	if err := r.Client.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, &sb); err != nil {
+	if err := r.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "default"}, &sb); err != nil {
 		t.Fatalf("Get ScalingBudget: %v", err)
 	}
 	return sb
@@ -102,7 +102,7 @@ func reconcileBudget(t *testing.T, r *ScalingBudgetReconciler, name string) auto
 
 func TestBudget_UtilizationRounding(t *testing.T) {
 	// spend=50500 millidollars, ceiling=100000 millidollars → 50.5% → rounds to 51
-	budget := newBudget("b-round", 100000, 80)
+	budget := newBudget("b-round", 100000)
 	c := budgetClient(budget)
 
 	r := &ScalingBudgetReconciler{
@@ -119,7 +119,7 @@ func TestBudget_UtilizationRounding(t *testing.T) {
 }
 
 func TestBudget_BelowWarning_NoNotification(t *testing.T) {
-	budget := newBudget("b-safe", 100000, 80)
+	budget := newBudget("b-safe", 100000)
 	c := budgetClient(budget)
 
 	capture := &capturingSender{}
@@ -138,7 +138,7 @@ func TestBudget_BelowWarning_NoNotification(t *testing.T) {
 }
 
 func TestBudget_WarningThreshold_SendsWarning(t *testing.T) {
-	budget := newBudget("b-warn", 100000, 80)
+	budget := newBudget("b-warn", 100000)
 	c := budgetClient(budget)
 
 	capture := &capturingSender{}
@@ -160,7 +160,7 @@ func TestBudget_WarningThreshold_SendsWarning(t *testing.T) {
 }
 
 func TestBudget_WarningNotSentTwice(t *testing.T) {
-	budget := newBudget("b-warn2", 100000, 80)
+	budget := newBudget("b-warn2", 100000)
 	// Pre-set status so the controller thinks warning was already crossed.
 	budget.Status.UtilizationPercent = 90
 	c := budgetClient(budget)
@@ -181,7 +181,7 @@ func TestBudget_WarningNotSentTwice(t *testing.T) {
 }
 
 func TestBudget_Breach_SendsCriticalNotification(t *testing.T) {
-	budget := newBudget("b-breach", 50000, 80)
+	budget := newBudget("b-breach", 50000)
 	c := budgetClient(budget)
 
 	capture := &capturingSender{}
@@ -210,7 +210,7 @@ func TestBudget_Breach_SendsCriticalNotification(t *testing.T) {
 }
 
 func TestBudget_BreachNotSentTwice(t *testing.T) {
-	budget := newBudget("b-breach2", 50000, 80)
+	budget := newBudget("b-breach2", 50000)
 	// Pre-set status: already breached on a prior reconcile.
 	budget.Status.Breached = true
 	c := budgetClient(budget)
@@ -233,7 +233,7 @@ func TestBudget_BreachNotSentTwice(t *testing.T) {
 }
 
 func TestBudget_CostFetchError_SetsErrorCondition(t *testing.T) {
-	budget := newBudget("b-err", 100000, 80)
+	budget := newBudget("b-err", 100000)
 	c := budgetClient(budget)
 
 	r := &ScalingBudgetReconciler{
@@ -250,7 +250,7 @@ func TestBudget_CostFetchError_SetsErrorCondition(t *testing.T) {
 	}
 
 	var updated autoscalingv1alpha1.ScalingBudget
-	_ = r.Client.Get(context.Background(), types.NamespacedName{Name: "b-err", Namespace: "default"}, &updated)
+	_ = r.Get(context.Background(), types.NamespacedName{Name: "b-err", Namespace: "default"}, &updated)
 
 	cond := findFSOCondition(updated.Status.Conditions, "CostFetched")
 	if cond == nil {
@@ -262,7 +262,7 @@ func TestBudget_CostFetchError_SetsErrorCondition(t *testing.T) {
 }
 
 func TestBudget_ZeroCeiling_NoUtilizationPanic(t *testing.T) {
-	budget := newBudget("b-zero", 0, 80)
+	budget := newBudget("b-zero", 0)
 	c := budgetClient(budget)
 
 	r := &ScalingBudgetReconciler{
@@ -280,20 +280,10 @@ func TestBudget_ZeroCeiling_NoUtilizationPanic(t *testing.T) {
 }
 
 func TestBudget_NotificationTimestamp_UsesClock(t *testing.T) {
-	budget := newBudget("b-ts", 100000, 80)
+	budget := newBudget("b-ts", 100000)
 	c := budgetClient(budget)
 
 	fixedTime := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
-	var capturedTimestamp time.Time
-
-	type timestampSender struct{ capturingSender }
-
-	tsSender := &struct {
-		webhook.Sender
-		captured time.Time
-	}{}
-	_ = tsSender
-
 	// Use a custom sender to capture the alert timestamp.
 	capSender := &alertTimestampCapture{}
 	r := &ScalingBudgetReconciler{
@@ -306,7 +296,7 @@ func TestBudget_NotificationTimestamp_UsesClock(t *testing.T) {
 
 	reconcileBudget(t, r, "b-ts")
 
-	capturedTimestamp = capSender.lastTimestamp
+	capturedTimestamp := capSender.lastTimestamp
 	if !capturedTimestamp.Equal(fixedTime) {
 		t.Errorf("expected alert timestamp=%v (from clock), got %v", fixedTime, capturedTimestamp)
 	}

@@ -90,11 +90,10 @@ func (f fakeClock) Now() time.Time { return f.t }
 // fsoMetricQuerier returns a fixed value for InstantQuery.
 type fsoMetricQuerier struct {
 	value float64
-	err   error
 }
 
 func (q fsoMetricQuerier) InstantQuery(_ context.Context, _ string) (float64, error) {
-	return q.value, q.err
+	return q.value, nil
 }
 func (q fsoMetricQuerier) RangeQuery(_ context.Context, _ string, _, _ time.Time, _ time.Duration) ([]forecast.DataPoint, error) {
 	return nil, fmt.Errorf("not used")
@@ -148,14 +147,13 @@ func clusterEntry(name string, healthy bool, priority int32, maxCap *int32, over
 	}
 }
 
-func reconcilerFor(mainClient client.Client, registry multicluster.Registry, metricVal float64, metricErr error, clk Clock) *FederatedScaledObjectReconciler {
+func reconcilerFor(mainClient client.Client, registry multicluster.Registry, metricVal float64) *FederatedScaledObjectReconciler {
 	return &FederatedScaledObjectReconciler{
 		Client:          mainClient,
 		Scheme:          mainClient.Scheme(),
-		Clock:           clk,
 		ClusterRegistry: registry,
 		MetricQuerierFactory: func(_ string) (MetricQuerier, error) {
-			return fsoMetricQuerier{value: metricVal, err: metricErr}, metricErr
+			return fsoMetricQuerier{value: metricVal}, nil
 		},
 	}
 }
@@ -184,7 +182,7 @@ func TestFSO_BelowThreshold_NoSpillover(t *testing.T) {
 	c := fsoClient(s, fso)
 
 	reg := newFSORegistry(clusterEntry("oc-1", true, 0, nil))
-	r := reconcilerFor(c, reg, 40.0, nil, nil) // metric=40, threshold=100
+	r := reconcilerFor(c, reg, 40.0) // metric=40, threshold=100
 
 	updated := doReconcile(t, r, "fso-1")
 
@@ -202,7 +200,7 @@ func TestFSO_AboveThreshold_SpilloverDeployed(t *testing.T) {
 	c := fsoClient(s, fso, primaryDeploy(30))
 
 	reg := newFSORegistry(clusterEntry("oc-1", true, 0, nil))
-	r := reconcilerFor(c, reg, 80.0, nil, nil) // metric=80, threshold=50, primary=30 → need 50 more
+	r := reconcilerFor(c, reg, 80.0) // metric=80, threshold=50, primary=30 → need 50 more
 
 	updated := doReconcile(t, r, "fso-2")
 
@@ -223,7 +221,7 @@ func TestFSO_UnhealthyCluster_NotUsed(t *testing.T) {
 	c := fsoClient(s, fso, primaryDeploy(5))
 
 	reg := newFSORegistry(clusterEntry("oc-unhealthy", false, 0, nil)) // unhealthy
-	r := reconcilerFor(c, reg, 80.0, nil, nil)
+	r := reconcilerFor(c, reg, 80.0)
 
 	updated := doReconcile(t, r, "fso-3")
 
@@ -245,7 +243,7 @@ func TestFSO_Cooldown_BlocksSpillover(t *testing.T) {
 	c := fsoClient(s, fso, primaryDeploy(5))
 
 	reg := newFSORegistry(clusterEntry("oc-1", true, 0, nil))
-	r := reconcilerFor(c, reg, 999.0, nil, nil) // metric way above threshold
+	r := reconcilerFor(c, reg, 999.0) // metric way above threshold
 
 	updated := doReconcile(t, r, "fso-4")
 
@@ -295,7 +293,7 @@ func TestFSO_MaxCapacity_CapsReplicas(t *testing.T) {
 	c := fsoClient(s, fso, primaryDeploy(8))
 
 	reg := newFSORegistry(clusterEntry("oc-1", true, 0, &cap))
-	r := reconcilerFor(c, reg, 100.0, nil, nil) // needs 92 overflow, but capped at 5
+	r := reconcilerFor(c, reg, 100.0) // needs 92 overflow, but capped at 5
 
 	updated := doReconcile(t, r, "fso-6")
 
@@ -322,7 +320,7 @@ func TestFSO_MaxTotalReplicas_CapsAcrossClusters(t *testing.T) {
 		clusterEntry("oc-1", true, 1, int32p(20)),
 		clusterEntry("oc-2", true, 2, int32p(20)),
 	)
-	r := reconcilerFor(c, reg, 100.0, nil, nil)
+	r := reconcilerFor(c, reg, 100.0)
 
 	updated := doReconcile(t, r, "fso-7")
 
@@ -351,7 +349,7 @@ func TestFSO_ScaleDown_WhenMetricDrops(t *testing.T) {
 	entry := &multicluster.ClusterEntry{Name: "oc-1", Healthy: true, Client: overflowClient}
 	reg := newFSORegistry(entry)
 
-	r := reconcilerFor(c, reg, 40.0, nil, nil) // metric=40 < threshold=100 → scale down
+	r := reconcilerFor(c, reg, 40.0) // metric=40 < threshold=100 → scale down
 
 	updated := doReconcile(t, r, "fso-8")
 
@@ -377,7 +375,7 @@ func TestFSO_InvalidThreshold_ErrorCondition(t *testing.T) {
 	c := fsoClient(s, fso)
 
 	reg := newFSORegistry(clusterEntry("oc-1", true, 0, nil))
-	r := reconcilerFor(c, reg, 50.0, nil, nil)
+	r := reconcilerFor(c, reg, 50.0)
 
 	_, err := r.Reconcile(context.Background(), reconcile.Request{
 		NamespacedName: types.NamespacedName{Name: "fso-9", Namespace: "default"},
@@ -452,7 +450,7 @@ func TestFSO_PriorityOrder_LowerPriorityFilledFirst(t *testing.T) {
 		clusterEntry("oc-low-priority", true, 2, &cap),
 	)
 	// Demand exceeds the first cluster by two replicas.
-	r := reconcilerFor(c, reg, 15.0, nil, nil)
+	r := reconcilerFor(c, reg, 15.0)
 
 	updated := doReconcile(t, r, "fso-11")
 
@@ -481,7 +479,7 @@ func TestFSO_AtThreshold_NoSpillover(t *testing.T) {
 	c := fsoClient(s, fso)
 
 	reg := newFSORegistry(clusterEntry("oc-1", true, 0, nil))
-	r := reconcilerFor(c, reg, 50.0, nil, nil) // metric == threshold (not strictly greater)
+	r := reconcilerFor(c, reg, 50.0) // metric == threshold (not strictly greater)
 
 	updated := doReconcile(t, r, "fso-12")
 
@@ -496,7 +494,7 @@ func TestFSO_LastScaleTime_SetOnSuccess(t *testing.T) {
 	c := fsoClient(s, fso, primaryDeploy(5))
 
 	reg := newFSORegistry(clusterEntry("oc-1", true, 0, nil))
-	r := reconcilerFor(c, reg, 80.0, nil, nil)
+	r := reconcilerFor(c, reg, 80.0)
 
 	updated := doReconcile(t, r, "fso-13")
 
@@ -530,7 +528,7 @@ func TestFSOSuppressionPreservesOverflow(t *testing.T) {
 			remote := primaryDeploy(3)
 			remote.Name = "worker-overflow"
 			entry := clusterEntry("oc", true, 1, nil, remote)
-			r := reconcilerFor(fsoClient(fsoScheme(), fso, profile, primaryDeploy(5)), newFSORegistry(entry), 12, nil, nil)
+			r := reconcilerFor(fsoClient(fsoScheme(), fso, profile, primaryDeploy(5)), newFSORegistry(entry), 12)
 			updated := doReconcile(t, r, fso.Name)
 			var got appsv1.Deployment
 			if err := entry.Client.Get(context.Background(), client.ObjectKeyFromObject(remote), &got); err != nil {
@@ -552,7 +550,7 @@ func TestFSOMetricBounds(t *testing.T) {
 		{"NaN", 5, "InvalidThreshold"}, {"10", math.Inf(1), "InvalidMetric"}, {"10", math.NaN(), "InvalidMetric"}, {"10", 1e20, "Reconciled"},
 	} {
 		fso := newFSO("bounds", tc.threshold, 0, overflowCluster("oc", 1, int32p(5)))
-		r := reconcilerFor(fsoClient(fsoScheme(), fso, primaryDeploy(2)), newFSORegistry(clusterEntry("oc", true, 1, nil)), tc.value, nil, nil)
+		r := reconcilerFor(fsoClient(fsoScheme(), fso, primaryDeploy(2)), newFSORegistry(clusterEntry("oc", true, 1, nil)), tc.value)
 		updated := doReconcile(t, r, fso.Name)
 		cond := findFSOCondition(updated.Status.Conditions, "Ready")
 		if cond == nil || cond.Reason != tc.reason || (tc.reason == "Reconciled" && updated.Status.TotalReplicas != 7) {

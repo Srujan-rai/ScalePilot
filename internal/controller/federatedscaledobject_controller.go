@@ -183,22 +183,15 @@ func (r *FederatedScaledObjectReconciler) Reconcile(ctx context.Context, req ctr
 			status.Replicas = previous[oc.Name].Replicas
 			status.LastSpillTime = previous[oc.Name].LastSpillTime
 		} else if spilloverNeeded && status.Healthy {
-			desiredOverflow := targetTotal - totalReplicas
-			if desiredOverflow < 0 {
-				desiredOverflow = 0
-			}
-			if oc.MaxCapacity != nil && desiredOverflow > *oc.MaxCapacity {
-				desiredOverflow = *oc.MaxCapacity
+			desiredOverflow := max(targetTotal-totalReplicas, 0)
+			if oc.MaxCapacity != nil {
+				desiredOverflow = min(desiredOverflow, *oc.MaxCapacity)
 			}
 
 			// Respect max total replicas.
 			if fso.Spec.MaxTotalReplicas != nil {
 				remaining := *fso.Spec.MaxTotalReplicas - totalReplicas
-				if remaining <= 0 {
-					desiredOverflow = 0
-				} else if desiredOverflow > remaining {
-					desiredOverflow = remaining
-				}
+				desiredOverflow = min(desiredOverflow, max(0, remaining))
 			}
 
 			if desiredOverflow > 0 && r.ClusterRegistry != nil {

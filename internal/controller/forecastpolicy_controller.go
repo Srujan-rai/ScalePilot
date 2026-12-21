@@ -144,12 +144,7 @@ func (r *ForecastPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return r.updateStatusError(ctx, &policy, "ModelCorrupted", fmt.Sprintf("failed to parse model: %v", err)), nil
 	}
 
-	factory := r.ForecasterFactory
-	if factory == nil {
-		factory = defaultForecasterFactory
-	}
-
-	forecaster, err := factory(policy.Spec)
+	forecaster, err := r.newForecaster(policy.Spec)
 	if err != nil {
 		return r.updateStatusError(ctx, &policy, "InvalidConfig", err.Error()), nil
 	}
@@ -291,12 +286,7 @@ func (r *ForecastPolicyReconciler) trainModelAsync(ctx context.Context, policy a
 	ctx, cancel := context.WithTimeout(ctx, trainingFetchTimeout)
 	defer cancel()
 
-	factory := r.ForecasterFactory
-	if factory == nil {
-		factory = defaultForecasterFactory
-	}
-
-	forecaster, err := factory(policy.Spec)
+	forecaster, err := r.newForecaster(policy.Spec)
 	if err != nil {
 		logger.Error(err, "failed to create forecaster")
 		r.reportTrainingFailure(policyKey, fmt.Sprintf("forecaster: %v", err))
@@ -547,6 +537,13 @@ func (r *ForecastPolicyReconciler) evaluateScaleUpGuard(ctx context.Context, pol
 		return false, val, fmt.Sprintf("instant query value %.6g > max %.6g", val, maxVal), nil
 	}
 	return true, val, "", nil
+}
+
+func (r *ForecastPolicyReconciler) newForecaster(spec autoscalingv1alpha1.ForecastPolicySpec) (forecast.Forecaster, error) {
+	if r.ForecasterFactory != nil {
+		return r.ForecasterFactory(spec)
+	}
+	return defaultForecasterFactory(spec)
 }
 
 // defaultForecasterFactory creates a Forecaster from the policy spec using
